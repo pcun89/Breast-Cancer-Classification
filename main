@@ -1,18 +1,208 @@
 from __future__ import annotations
 import os
-from typing import Tuple, Dict, Any
+import json
+from typing import Tuple, Any, Dict, Optional
 
 import numpy as np
 import pandas as pd
 from sklearn.datasets import load_breast_cancer
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import train_test_split, GridSearchCV
-from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import (
-    accuracy_score,
-    precision_score,
-    recall_score,
-    f1_score,
-    classification_report,
+from sklearn.feature_selection import SelectFromModel
+from sklearn.model_selection import (
+    train_test_split,
+    RandomizedSearchCV,
+    StratifiedKFold,
 )
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import classification_report, accuracy_score, f1_score
 import joblib
+from scipy.stats import randint, uniform
+
+# constants
+RANDOM_STATE = 42
+OUTPUT_ARTIFACT = "optimized_model.joblib"
+# number of hyperparameter settings to try (tune to tradeoff speed vs thoroughness)
+SEARCH_ITER = 20
+
+
+def loadDataset() -> Tuple[pd.DataFrame, pd.Series]:
+    """
+    Load dataset and return features DataFrame and target Series.
+    """
+    raw = load_breast_cancer(as_frame=True)
+    X_df = raw.frame.drop(columns=["target"])
+    y_series = raw.frame["target"]
+    return X_df, y_series
+
+
+def splitAndScale(
+    X_df: pd.DataFrame, y_series: pd.Series, testSize: float = 0.2
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[str]]:
+    """
+    Stratified train/test split and return numpy arrays ready for scikit-learn.
+
+    Returns:
+        X_train, X_test, y_train, y_test, featureNames
+    """
+    featureNames = list(X_df.columns)
+    X_train, X_test, y_train, y_test = train_test_split(
+        X_df.values,
+        y_series.values,
+        test_size=testSize,
+        random_state=RANDOM_STATE,
+        stratify=y_series,
+    )
+    return X_train, X_test, y_train, y_test, featureNames
+
+
+def buildPipeline(useFeatureSelection: bool = True) -> Pipeline:
+    """
+    Construct a sklearn Pipeline that includes scaling and (optional) feature selection.
+    Feature selection uses a fast tree-based estimator (RandomForest) to pick important features.
+    The final estimator is a RandomForestClassifier.
+    """
+    steps = [
+        ("scaler", StandardScaler()),  # scale before selection
+    ]
+
+    if useFeatureSelection:
+        # SelectFromModel will be fit inside the pipeline: fast and often reduces dimensionality
+        selector = SelectFromModel(
+            RandomForestClassifier(
+                n_estimators=50, random_state=RANDOM_STATE, n_jobs=-1),
+            threshold="median",
+        )
+        steps.append(("feature_selector", selector))
+
+    # final estimator (tunable)
+    rf = RandomForestClassifier(random_state=RANDOM_STATE, n_jobs=-1)
+    steps.append(("clf", rf))
+
+    pipeline = Pipeline(steps)
+    return pipeline
+
+
+def getSearchSpace() -> Dict[str, Any]:
+    """
+    Define a compact but effective randomized search space for RandomForestClassifier.
+    Using distributions (randint / uniform) gives RandomizedSearchCV continuous sampling.
+    """
+    # note: parameter names are pipeline-step prefixed: clf__param
+    paramDist = {
+        "clf__n_estimators": randint(50, 300),  # number of trees
+        "clf__max_depth": randint(3, 30),  # tree depth
+        "clf__min_samples_split": randint(2, 10),
+        "clf__min_samples_leaf": randint(1, 6),
+        # fraction of features to consider at each split
+        "clf__max_features": uniform(0.3, 0.7),
+        "clf__class_weight": ["balanced", "balanced_subsample", None],
+    }
+    return paramDist
+
+
+def tuneModel(
+    pipeline: Pipeline,
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    nIter: int = SEARCH_ITER,
+    cvFolds: int = 5,
+) -> RandomizedSearchCV:
+    """
+    Perform hyperparameter search using RandomizedSearchCV with StratifiedKFold.
+
+    Returns:
+        fitted RandomizedSearchCV object (accessible .best_estimator_, .best_params_, etc.)
+    """
+    paramDist = getSearchSpace()
+
+    # StratifiedKFold for reliable folds on classification
+    skf = StratifiedKFold(n_splits=cvFolds, shuffle=True,
+                          random_state=RANDOM_STATE)
+
+    rndSearch = RandomizedSearchCV(
+        estimator=pipeline,
+        param_distributions=paramDist,
+        n_iter=nIter,
+        scoring="f1",
+        n_jobs=-1,  # parallelize across parameter settings / CV folds
+        cv=skf,
+        random_state=RANDOM_STATE,
+        verbose=1,
+        return_train_score=False,
+    )
+
+    rndSearch.fit(X_train, y_train)
+    return rndSearch
+
+
+def evaluateAndReport(model: Any, X_test: np.ndarray, y_test: np.ndarray, featureNames: Optional[list[str]] = None) -> None:
+    """
+    Evaluate model on test set and print concise metrics + classification report.
+    """
+    yPred = model.predict(X_test)
+    acc = accuracy_score(y_test, yPred)
+    f1 = f1_score(y_test, yPred)
+
+    print("=== Test set performance ===")
+    print(f"Accuracy: {acc:.4f} | F1-score: {f1:.4f}")
+    print("\nClassification report:")
+    print(classification_report(y_test, yPred))
+
+    # If the pipeline has a SelectFromModel, print number of selected features
+    try:
+        if hasattr(model, "named_steps") and "feature_selector" in model.named_steps:
+            selector = model.named_steps["feature_selector"]
+            # If selector is fitted, support_ exists
+            if hasattr(selector, "get_support"):
+                mask = selector.get_support()
+                selected = [n for n, m in zip(featureNames or [], mask) if m]
+                print(f"Selected features count: {len(selected)}")
+                if selected:
+                    print("Top selected features (first 10):", selected[:10])
+    except Exception:
+        # Non-critical; best-effort printing
+        pass
+
+
+def saveArtifact(model: Any, featureNames: list[str], outPath: str = OUTPUT_ARTIFACT) -> None:
+    """
+    Persist pipeline (model), feature names and metadata to disk with joblib.
+    """
+    metadata = {
+        "feature_names": featureNames,
+        "random_state": RANDOM_STATE,
+    }
+    artifact = {"pipeline": model, "metadata": metadata}
+    joblib.dump(artifact, outPath)
+    print(f"Saved optimized pipeline and metadata to: {outPath}")
+
+
+def main() -> None:
+    """
+    Main flow: load data, split, build pipeline, tune, evaluate, save.
+    """
+    print("Loading dataset...")
+    X_df, y_series = loadDataset()
+    X_train, X_test, y_train, y_test, featureNames = splitAndScale(
+        X_df, y_series, testSize=0.2)
+
+    print("Building pipeline (scaler + optional feature selection + classifier)...")
+    pipeline = buildPipeline(useFeatureSelection=True)
+
+    print("Starting randomized hyperparameter search (this will use all CPU cores)...")
+    rndSearch = tuneModel(pipeline, X_train, y_train,
+                          nIter=SEARCH_ITER, cvFolds=5)
+    bestPipeline = rndSearch.best_estimator_
+    print(f"Best params: {rndSearch.best_params_}")
+    print(f"Best CV score (f1): {rndSearch.best_score_:.4f}")
+
+    print("\nEvaluating best pipeline on held-out test set...")
+    evaluateAndReport(bestPipeline, X_test, y_test, featureNames=featureNames)
+
+    print("\nSaving artifact...")
+    saveArtifact(bestPipeline, featureNames, outPath=OUTPUT_ARTIFACT)
+
+
+if __name__ == "__main__":
+    main()
