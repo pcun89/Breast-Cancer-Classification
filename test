@@ -1,0 +1,60 @@
+# tests/test_main_optimized.py
+"""
+Pytest smoke tests for the optimized classification pipeline (main_optimized.py).
+
+Assumes the implementation from the user's message is available as `main_optimized`
+(i.e., save that code as main_optimized.py in the project root).
+
+Tests included:
+- test_loadDataset_and_basic_properties
+- test_splitAndScale_shapes_and_stratification
+- test_buildPipeline_smoke_fit_predict
+- test_tuneModel_smoke_runs (marked slow; uses small n_iter and data slice)
+- test_save_and_load_artifact
+"""
+import os
+import joblib
+import numpy as np
+import pytest
+import tempfile
+
+import main_optimized as mod  # module under test
+
+
+def test_loadDataset_and_basic_properties():
+    X_df, y_series = mod.loadDataset()
+    # Basic sanity checks
+    assert hasattr(X_df, "shape")
+    assert hasattr(y_series, "shape")
+    assert X_df.shape[0] == y_series.shape[0]
+    assert X_df.shape[1] > 0
+
+
+def test_splitAndScale_shapes_and_feature_names():
+    X_df, y_series = mod.loadDataset()
+    X_train, X_test, y_train, y_test, featureNames = mod.splitAndScale(X_df, y_series, testSize=0.25)
+    # shapes and types
+    assert isinstance(X_train, np.ndarray) and isinstance(X_test, np.ndarray)
+    assert isinstance(y_train, np.ndarray) and isinstance(y_test, np.ndarray)
+    assert X_train.ndim == 2 and X_test.ndim == 2
+    assert len(featureNames) == X_train.shape[1]
+    # Check stratified sizes roughly preserved (class counts not zero)
+    assert y_train.size > 0 and y_test.size > 0
+
+
+def test_buildPipeline_smoke_fit_predict():
+    pipeline = mod.buildPipeline(useFeatureSelection=True)
+    assert hasattr(pipeline, "fit") and hasattr(pipeline, "predict")
+    # Fit pipeline on a small subset (smoke test)
+    X_df, y_series = mod.loadDataset()
+    X_train, X_test, y_train, y_test, featureNames = mod.splitAndScale(X_df, y_series, testSize=0.9)
+    # use only first 150 rows to be fast
+    smallX = X_train[:150]
+    smally = y_train[:150]
+    pipeline.fit(smallX, smally)
+    preds = pipeline.predict(smallX[:10])
+    assert preds.shape[0] == 10
+
+
+@pytest.mark.slow
+def
